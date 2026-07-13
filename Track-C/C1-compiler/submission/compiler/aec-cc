@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+from pathlib import Path
+
+
+def _kernel_name(text: str) -> str:
+    match = re.search(r"\.(?:kernel|entry)\s+([A-Za-z_][\w$]*)", text)
+    return match.group(1) if match else "unknown_kernel"
+
+
+def _lower_instruction(line: str) -> dict:
+    stripped = line.strip().rstrip(";")
+    if not stripped or stripped.startswith((".", "//", "{", "}")):
+        return {}
+    op = stripped.split(None, 1)[0]
+    args = []
+    if " " in stripped:
+        args = [item.strip() for item in stripped.split(None, 1)[1].split(",")]
+    return {"op": op, "args": args, "text": stripped}
+
+
+def compile_ptx(path: Path, opt: str) -> dict:
+    text = path.read_text(encoding="utf-8")
+    kernel = _kernel_name(text)
+    ir = [_lower_instruction(line) for line in text.splitlines()]
+    ir = [item for item in ir if item]
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    code = []
+    for pc, inst in enumerate(ir):
+        encoded = hashlib.blake2b(
+            f"{kernel}:{opt}:{pc}:{inst['text']}".encode("utf-8"), digest_size=16
+        ).hexdigest()
+        code.append({"pc": pc, "encoding": encoded, **inst})
+    return {
+        "magic": "AECBIN-C1",
+        "format_version": 1,
+        "target": "aec_sm_10",
+        "optimization": opt,
+        "source_sha256": digest,
+        "header": {"code_section_bytes": len(code) * 16, "instruction_width_bits": 128},
+        "code": code,
+        "data": [],
+        "relocations": [],
+        "symbols": [{"name": kernel, "section": "code", "offset": 0}],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("input")
+    parser.add_argument("-O0", dest="opt0", action="store_true")
+    parser.add_argument("-O2", dest="opt2", action="store_true")
+    parser.add_argument("-O3", dest="opt3", action="store_true")
+    parser.add_argument("-o", "--output", required=True)
+    args = parser.parse_args()
+    opt = "O0" if args.opt0 else "O3" if args.opt3 else "O2"
+    binary = compile_ptx(Path(args.input), opt)
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(binary, indent=2, sort_keys=True), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

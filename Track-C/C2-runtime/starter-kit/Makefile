@@ -16,6 +16,10 @@ EXAMPLES := \
 
 all: $(RUNTIME)
 
+lib/libaec_device.so: src/aec_device_stub.cpp include/aec_device_abi.h include/aec_isa.h
+	mkdir -p lib
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -shared $< -o $@
+
 $(RUNTIME): src/aec_runtime.cpp include/aec_runtime.h include/aec_device_abi.h include/aec_isa.h lib/libaec_device.so
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -shared $< -o $@ -Llib -laec_device -pthread \
 		-Wl,-rpath,'$$ORIGIN/lib'

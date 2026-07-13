@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import sys
+
+
+def main() -> int:
+    try:
+        request = json.load(sys.stdin)
+    except Exception:
+        request = {}
+    ptx_name = str(request.get("input", request.get("ptx", ""))).lower()
+    opt = "-O3" if "gemm" in ptx_name or "schedule" in ptx_name else "-O2"
+    json.dump({"compiler_flags": [opt], "notes": "deterministic public baseline"}, sys.stdout)
+    sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

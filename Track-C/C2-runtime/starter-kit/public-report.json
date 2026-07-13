@@ -1,0 +1,400 @@
+{
+  "competition": "AEC-C2",
+  "gates": {
+    "basic": true,
+    "excellent": false,
+    "good": true
+  },
+  "level": "Good",
+  "profile": "public",
+  "requirement_filter": null,
+  "requirements": {
+    "R101": {
+      "cases": [],
+      "detail": "device metadata and TLS error isolation verified",
+      "device_evidence": {
+        "dma_commands": 0,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 0,
+        "submitted_commands": 0,
+        "total_virtual_cycles": 0
+      },
+      "earned": 4,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 4
+    },
+    "R102": {
+      "cases": [],
+      "detail": "allocation reuse, OOM, and double-free behavior verified",
+      "device_evidence": {
+        "dma_commands": 0,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 0,
+        "submitted_commands": 0,
+        "total_virtual_cycles": 0
+      },
+      "earned": 6,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 6
+    },
+    "R103": {
+      "cases": [],
+      "detail": "synchronous copies and allocation-relative bounds verified",
+      "device_evidence": {
+        "dma_commands": 2,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 2,
+        "total_virtual_cycles": 200
+      },
+      "earned": 6,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 6
+    },
+    "R104": {
+      "cases": [],
+      "detail": "registered vector-add launch and launch validation verified",
+      "device_evidence": {
+        "dma_commands": 3,
+        "instructions_retired": 64,
+        "isa_launches": 1,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064562423267328,
+        "last_trace_digest": 11567045183335366880,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 4,
+        "total_virtual_cycles": 800
+      },
+      "earned": 4,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 4
+    },
+    "R105": {
+      "cases": [],
+      "detail": "stream FIFO and asynchronous copy verified",
+      "device_evidence": {
+        "dma_commands": 2,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 228,
+        "submitted_commands": 2,
+        "total_virtual_cycles": 456
+      },
+      "earned": 5,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 5
+    },
+    "R106": {
+      "cases": [],
+      "detail": "event generations, cycle capture, and async error propagation verified",
+      "device_evidence": {
+        "dma_commands": 1,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 356,
+        "submitted_commands": 1,
+        "total_virtual_cycles": 356
+      },
+      "earned": 5,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 5
+    },
+    "R201": {
+      "cases": [],
+      "detail": "FP32 and INT32 GEMM match an independent scalar oracle",
+      "device_evidence": {
+        "dma_commands": 6,
+        "instructions_retired": 128,
+        "isa_launches": 2,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064605373202434,
+        "last_trace_digest": 15312034564592432508,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 8,
+        "total_virtual_cycles": 1602
+      },
+      "earned": 10,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 10
+    },
+    "R202": {
+      "cases": [],
+      "detail": "all low-precision formats and FP64 match independent encoding/oracles",
+      "device_evidence": {
+        "dma_commands": 18,
+        "instructions_retired": 384,
+        "isa_launches": 6,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064605373005826,
+        "last_trace_digest": 15324474439151551837,
+        "last_virtual_cycles": 101,
+        "submitted_commands": 24,
+        "total_virtual_cycles": 4804
+      },
+      "earned": 10,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 10
+    },
+    "R203": {
+      "cases": [],
+      "detail": "packed INT4 and INT8 GEMM match exact INT32 results",
+      "device_evidence": {
+        "dma_commands": 6,
+        "instructions_retired": 128,
+        "isa_launches": 2,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064605373136898,
+        "last_trace_digest": 15311077989476078163,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 8,
+        "total_virtual_cycles": 1600
+      },
+      "earned": 4,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 4
+    },
+    "R204": {
+      "cases": [],
+      "detail": "AXPY, DOT, and NRM2 match ordered FP32 oracles",
+      "device_evidence": {
+        "dma_commands": 6,
+        "instructions_retired": 192,
+        "isa_launches": 3,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064652617580544,
+        "last_trace_digest": 4979441113846835089,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 9,
+        "total_virtual_cycles": 2100
+      },
+      "earned": 6,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 6
+    },
+    "R301": {
+      "cases": [],
+      "detail": "command types and deterministic completion accounting verified",
+      "device_evidence": {
+        "dma_commands": 3,
+        "instructions_retired": 64,
+        "isa_launches": 1,
+        "isa_traps": 0,
+        "last_kernel_handle": 12592064562423267328,
+        "last_trace_digest": 11567045183335366880,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 4,
+        "total_virtual_cycles": 800
+      },
+      "earned": 6,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 6
+    },
+    "R302": {
+      "cases": [],
+      "detail": "both DMA channels, asynchronous bounds, and recovery verified",
+      "device_evidence": {
+        "dma_commands": 3,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 100,
+        "submitted_commands": 3,
+        "total_virtual_cycles": 364
+      },
+      "earned": 6,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 6
+    },
+    "R303": {
+      "cases": [],
+      "detail": "registration lifecycle and modeled zero-copy benefit verified",
+      "device_evidence": {
+        "dma_commands": 1,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 1124,
+        "submitted_commands": 1,
+        "total_virtual_cycles": 1124
+      },
+      "earned": 4,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 4
+    },
+    "R304": {
+      "cases": [],
+      "detail": "DMA/kernel fault injection and post-fault recovery verified",
+      "device_evidence": {
+        "dma_commands": 1,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 132,
+        "submitted_commands": 1,
+        "total_virtual_cycles": 132
+      },
+      "earned": 4,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 4
+    },
+    "R401": {
+      "cases": [
+        {
+          "action": {
+            "channel": 0,
+            "chunk_bytes": 4096,
+            "queue_depth": 1,
+            "use_zero_copy": false
+          },
+          "baseline_cycles": 132,
+          "candidate_cycles": 132,
+          "case_id": 0,
+          "fraction": 0.0,
+          "visibility": "public"
+        },
+        {
+          "action": {
+            "channel": 0,
+            "chunk_bytes": 65536,
+            "queue_depth": 2,
+            "use_zero_copy": true
+          },
+          "baseline_cycles": 2508,
+          "candidate_cycles": 1069,
+          "case_id": 1,
+          "fraction": 1.0,
+          "visibility": "public"
+        },
+        {
+          "action": {
+            "channel": 0,
+            "chunk_bytes": 1048576,
+            "queue_depth": 2,
+            "use_zero_copy": false
+          },
+          "baseline_cycles": 39001,
+          "candidate_cycles": 16497,
+          "case_id": 2,
+          "fraction": 1.0,
+          "visibility": "public"
+        }
+      ],
+      "detail": "DMA Agent schema/correctness passed; public diagnostic=1.000000; hidden performance=0.000000",
+      "device_evidence": {
+        "dma_commands": 0,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 0,
+        "submitted_commands": 0,
+        "total_virtual_cycles": 0
+      },
+      "earned": 4.0,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 10
+    },
+    "R402": {
+      "cases": [
+        {
+          "action": {
+            "kernel_id": "vectorized"
+          },
+          "baseline_cycles": 4196,
+          "candidate_cycles": 612,
+          "case_id": 0,
+          "fraction": 1.0,
+          "image_id": 787971,
+          "instructions_retired": 154,
+          "trace_digest": 1238276933543558630,
+          "visibility": "public"
+        },
+        {
+          "action": {
+            "kernel_id": "tiled"
+          },
+          "baseline_cycles": 940,
+          "candidate_cycles": 380,
+          "case_id": 1,
+          "fraction": 1.0,
+          "image_id": 723202,
+          "instructions_retired": 96,
+          "trace_digest": 15311077989476078163,
+          "visibility": "public"
+        },
+        {
+          "action": {
+            "kernel_id": "naive"
+          },
+          "baseline_cycles": 139,
+          "candidate_cycles": 139,
+          "case_id": 2,
+          "fraction": 0.0,
+          "image_id": 656385,
+          "instructions_retired": 35,
+          "trace_digest": 15945766678647657844,
+          "visibility": "public"
+        }
+      ],
+      "detail": "Kernel Agent legality passed; public diagnostic=1.000000; hidden performance=0.000000",
+      "device_evidence": {
+        "dma_commands": 0,
+        "instructions_retired": 0,
+        "isa_launches": 0,
+        "isa_traps": 0,
+        "last_kernel_handle": 0,
+        "last_trace_digest": 0,
+        "last_virtual_cycles": 0,
+        "submitted_commands": 0,
+        "total_virtual_cycles": 0
+      },
+      "earned": 4.0,
+      "hidden_positive": false,
+      "passed": true,
+      "possible": 10
+    }
+  },
+  "schema_version": 2,
+  "score": 88.0,
+  "submission": "/Users/a19342/dev/Hackathon2026-7/Agentic4SystemSummerSchoolContest/Track-C/C2-runtime/starter-kit"
+}
