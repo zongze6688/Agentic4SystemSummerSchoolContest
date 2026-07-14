@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import struct
+
+
+OP = {
+    0x0001: "ADD", 0x0002: "SUB", 0x0003: "MUL", 0x0004: "MAD", 0x0005: "FMA",
+    0x0010: "AND", 0x0011: "OR", 0x0012: "XOR", 0x0014: "SHL", 0x0015: "SHR",
+    0x0021: "CMPP", 0x0030: "LD", 0x0031: "ST", 0x0040: "BR", 0x0041: "BRX",
+    0x0045: "HALT", 0x0054: "CPY", 0x0055: "LOADI", 0x0056: "LOADI64",
+}
+def model(path):
+    data = open(path, "rb").read()
+    if len(data) % 16:
+        raise SystemExit("input size is not a multiple of 16")
+    ready = [0] * 256
+    pred_ready = [0] * 8
+    depth = loads = stores = branches = 0
+    hist = {}
+    decoded = []
+    inst_costs = []
+    for pc in range(len(data) // 16):
+        w0, w1, w2, w3 = struct.unpack_from("<IIII", data, pc * 16)
+        op = OP.get((w3 >> 16) & 0xFFFF, "UNKNOWN")
+        decoded.append((op, w0, w1, w2, w3))
+        hist[op] = hist.get(op, 0) + 1
+        ctrl = w3 & 0xFFFF
+        dst = (w2 >> 16) & 0xFFFF
+        src1 = w2 & 0xFFFF
+        src2 = w1 & 0xFFFF
+        src3 = w0 & 0xFFFF
+        pred = ctrl & 0x7
+        src_ready = 0
+        for r in (src1, src2, src3):
+            if r < 256:
+                src_ready = max(src_ready, ready[r])
+        if op == "BRX":
+            src_ready = max(src_ready, pred_ready[pred])
+        cost = 1
+        inst_costs.append(cost)
+        done = src_ready + cost
+        if op == "LD":
+            loads += 1
+        elif op == "ST":
+            stores += 1
+        elif op in {"BR", "BRX"}:
+            branches += 1
+        if op == "CMPP":
+            pred_ready[dst & 7] = done
+        elif op not in {"ST", "BR", "BRX", "HALT"} and dst < 256:
+            ready[dst] = done
+        depth = max(depth, done)
+    n = len(data) // 16
+    static_instructions = n
+    default_loop_iterations = 128
+    loop_extra = 0
+    loop_count = 0
+    for pc, (op, target, _w1, _w2, _w3) in enumerate(decoded):
+        if op in {"BR", "BRX"} and target < pc:
+            loop_count += 1
+            body_cost = sum(inst_costs[target:pc + 1])
+            loop_extra += body_cost * (default_loop_iterations - 1)
+            exit_probe = 0
+            for probe in range(target, pc):
+                exit_probe += inst_costs[probe]
+                if decoded[probe][0] == "BRX":
+                    break
+            loop_extra += exit_probe
+    dynamic_instructions = static_instructions + loop_extra
+    return {
+        "instruction_count": n,
+        "estimated_static_instructions": static_instructions,
+        "estimated_dynamic_instructions": dynamic_instructions,
+        "estimated_warp_dynamic_instructions": dynamic_instructions,
+        "estimated_cycles": dynamic_instructions,
+        "estimated_dynamic_cycles": dynamic_instructions,
+        "estimated_loops": loop_count,
+        "default_loop_iterations": default_loop_iterations,
+        "estimated_dependency_depth": int(depth),
+        "load_count": loads,
+        "store_count": stores,
+        "branch_count": branches,
+        "memory_instruction_ratio": round((loads + stores) / n, 6) if n else 0.0,
+        "opcode_histogram": hist,
+        "model_notes": "Local model: warp-level dynamic instruction estimate; each executed AEC instruction has unit cost, and backward branches use a default 128-iteration estimate.",
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("aecbin")
+    ns = ap.parse_args()
+    print(json.dumps(model(ns.aecbin), indent=2))
+
+
+if __name__ == "__main__":
+    main()

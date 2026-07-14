@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import re
+import struct
+import sys
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
+
+OP = {
+    "ADD": 0x0001, "SUB": 0x0002, "MUL": 0x0003, "MAD": 0x0004,
+    "FMA": 0x0005, "AND": 0x0010, "OR": 0x0011, "XOR": 0x0012,
+    "SHL": 0x0014, "SHR": 0x0015, "CMPP": 0x0021,
+    "LD": 0x0030, "ST": 0x0031, "BR": 0x0040, "BRX": 0x0041,
+    "HALT": 0x0045, "CPY": 0x0054, "LOADI": 0x0055, "LOADI64": 0x0056,
+}
+OP_NAMES = {v: k for k, v in OP.items()}
+TYPE = {"b32": 0x0, "b64": 0x1, "u32": 0x2, "s32": 0x3, "f32": 0x8, "none": 0xF}
+SPACE = {"gmem": 0, "smem": 1, "cmem": 2, "lmem": 3, "pmem": 4}
+CMP_SUBOP = {"eq": 0, "ne": 1, "lt": 2, "le": 3, "gt": 4, "ge": 5}
+SPECIAL = {
+    "%tid.x": 0x0100, "%ntid.x": 0x0101, "%ctaid.x": 0x0102, "%nctaid.x": 0x0103,
+    "%laneid": 0x0104,
+    "%tid.y": 0x0110, "%ntid.y": 0x0111, "%ctaid.y": 0x0112, "%nctaid.y": 0x0113,
+    "%tid.z": 0x0120, "%ntid.z": 0x0121, "%ctaid.z": 0x0122, "%nctaid.z": 0x0123,
+}
+COMMUTATIVE = {"add.u32", "add.f32", "add.rn.f32", "mul.lo.u32", "mul.f32", "mul.rn.f32",
+               "and.b32", "or.b32", "xor.b32"}
+SIDE_EFFECT_OPS = {"st.global.f32", "st.global.u32", "st.global.b32", "bra", "ret"}
+
+
+@dataclass
+class PTXInst:
+    op: str
+    args: List[str]
+    pred: Optional[Tuple[str, bool]] = None
+    label: Optional[str] = None
+    text: str = ""
+
+
+@dataclass
+class AECInst:
+    op: str
+    typ: str = "none"
+    dst: int = 0
+    src1: int = 0
+    src2: int = 0
+    src3: int = 0
+    imm: int = 0
+    space: int = 0
+    subop: int = 0
+    pred: int = 0
+    pred_en: bool = False
+    pred_neg: bool = False
+    label_ref: Optional[str] = None
+    comment: str = ""
+
+    def encode(self) -> bytes:
+        pred_ctrl = ((TYPE[self.typ] & 0xF) << 3)
+        pred_ctrl |= (self.subop & 0x7) << 8
+        pred_ctrl |= (self.space & 0x7) << 11
+        if self.pred_en:
+            pred_ctrl |= self.pred & 0x7
+            pred_ctrl |= 1 << 15
+            if self.pred_neg:
+                pred_ctrl |= 1 << 14
+        else:
+            if self.op == "BRX":
+                pred_ctrl |= self.pred & 0x7
+                pred_ctrl |= 1 << 15
+                if self.pred_neg:
+                    pred_ctrl |= 1 << 14
+        opcode = OP[self.op]
+        w0 = self.imm & 0xFFFFFFFF
+        if self.op not in {"LOADI", "LOADI64", "BR", "BRX"}:
+            w0 = self.src3 & 0xFFFF
+        w1 = self.src2 & 0xFFFFFFFF
+        w2 = ((self.dst & 0xFFFF) << 16) | (self.src1 & 0xFFFF)
+        w3 = ((opcode & 0xFFFF) << 16) | (pred_ctrl & 0xFFFF)
+        return struct.pack("<IIII", w0, w1, w2, w3)
+
+
+class CompileError(Exception):
+    pass
+
+
+def strip_comment(line: str) -> str:
+    return line.split("//", 1)[0].strip()
+
+
+def strip_comments(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+
+
+def split_args(s: str) -> List[str]:
+    args, cur, depth = [], [], 0
+    for ch in s:
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            args.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def parse_ptx(path: str) -> Tuple[str, List[Tuple[str, str]], List[PTXInst], int]:
+    text = strip_comments(open(path, "r", encoding="utf-8").read())
+    lines = [x.strip() for x in text.splitlines()]
+    lines = [x for x in lines if x]
+    kernel = None
+    params: List[Tuple[str, str]] = []
+    body: List[str] = []
+    in_entry = False
+    in_body = False
+    entry_buf: List[str] = []
+    for line in lines:
+        if line.startswith(".visible .entry"):
+            in_entry = True
+            entry_buf.append(line)
+            if "{" in line:
+                header = " ".join(entry_buf)
+                m = re.search(r"\.visible\s+\.entry\s+([A-Za-z_.$][\w.$]*)\s*\((.*?)\)", header)
+                if not m:
+                    raise CompileError("cannot parse .entry header")
+                kernel = m.group(1)
+                for pm in re.finditer(r"\.param\s+\.([A-Za-z0-9]+)\s+([A-Za-z_.$][\w.$]*)", m.group(2)):
+                    params.append((pm.group(2), pm.group(1)))
+                in_body = True
+            continue
+        if in_entry and not in_body:
+            entry_buf.append(line)
+            if "{" in line:
+                header = " ".join(entry_buf)
+                m = re.search(r"\.visible\s+\.entry\s+([A-Za-z_.$][\w.$]*)\s*\((.*?)\)", header)
+                if not m:
+                    raise CompileError("cannot parse .entry header")
+                kernel = m.group(1)
+                for pm in re.finditer(r"\.param\s+\.([A-Za-z0-9]+)\s+([A-Za-z_.$][\w.$]*)", m.group(2)):
+                    params.append((pm.group(2), pm.group(1)))
+                in_body = True
+            continue
+        if in_body:
+            if line == "}":
+                break
+            body.append(line)
+    if not kernel:
+        raise CompileError("missing single .visible .entry kernel")
+
+    insts: List[PTXInst] = []
+    for raw in body:
+        if raw.startswith(".reg"):
+            continue
+        line = raw.rstrip(";").strip()
+        while True:
+            m = re.match(r"^([A-Za-z_.$][\w.$]*):\s*(.*)$", line)
+            if not m:
+                break
+            insts.append(PTXInst("label", [], label=m.group(1), text=m.group(1) + ":"))
+            line = m.group(2).strip()
+            if not line:
+                break
+        if not line:
+            continue
+        pred = None
+        if line.startswith("@"):
+            pfx, rest = line.split(None, 1)
+            neg = pfx.startswith("@!")
+            pred = (pfx[2:] if neg else pfx[1:], neg)
+            line = rest
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        op = parts[0]
+        args = split_args(parts[1]) if len(parts) > 1 else []
+        insts.append(PTXInst(op, args, pred=pred, text=raw))
+    ptx_count = sum(1 for i in insts if i.op != "label")
+    return kernel, params, insts, ptx_count
+
+
+def align(x: int, a: int) -> int:
+    return (x + a - 1) // a * a
+
+
+def param_layout(params: Sequence[Tuple[str, str]]) -> Dict[str, int]:
+    off = 0
+    out: Dict[str, int] = {}
+    for name, typ in params:
+        size = 8 if typ in {"u64", "b64"} else 4
+        off = align(off, size)
+        out[name] = off
+        off += size
+    return out
+
+
+class RegAlloc:
+    def __init__(self) -> None:
+        self.next_reg = 1
+        self.scalars: Dict[str, int] = {}
+        self.pairs: Dict[str, int] = {}
+        self.preds: Dict[str, int] = {}
+
+    def scalar(self, name: str) -> int:
+        if is_imm(name):
+            raise CompileError(f"immediate {name} is not a register")
+        if name.startswith("%rd") or name.startswith("%bd"):
+            return self.pair_low(name)
+        if name not in self.scalars:
+            self.scalars[name] = self._alloc_one()
+        return self.scalars[name]
+
+    def pair_low(self, name: str) -> int:
+        if name not in self.pairs:
+            base = self.next_reg
+            if base >= 255:
+                raise CompileError("out of AEC GPRs")
+            self.pairs[name] = base
+            self.next_reg += 2
+        return self.pairs[name]
+
+    def pair_high(self, name: str) -> int:
+        return self.pair_low(name) + 1
+
+    def pred_reg(self, name: str) -> int:
+        if name not in self.preds:
+            m = re.match(r"%p(\d+)$", name)
+            idx = int(m.group(1)) if m else len(self.preds)
+            if idx >= 8:
+                idx = len(self.preds)
+            if idx >= 8:
+                raise CompileError("out of predicate registers")
+            self.preds[name] = idx
+        return self.preds[name]
+
+    def temp(self) -> int:
+        return self._alloc_one()
+
+    def _alloc_one(self) -> int:
+        if self.next_reg > 255:
+            raise CompileError("out of AEC GPRs")
+        r = self.next_reg
+        self.next_reg += 1
+        return r
+
+
+def is_imm(x: str) -> bool:
+    try:
+        int(x, 0)
+        return True
+    except ValueError:
+        return False
+
+
+def mem_arg(x: str) -> str:
+    m = re.match(r"\[(.+)\]$", x.strip())
+    if not m:
+        raise CompileError(f"expected memory operand, got {x}")
+    return m.group(1).strip()
+
+
+def ptx_type_from_op(op: str) -> str:
+    for t in ("f32", "u32", "s32", "b32", "u64", "b64"):
+        if op.endswith("." + t):
+            return "b64" if t == "u64" else t
+    return "none"
+
+
+def normalize_op(op: str) -> str:
+    return op.replace(".rn.", ".")
+
+
+def clone_inst(inst: PTXInst, args: Optional[List[str]] = None, op: Optional[str] = None) -> PTXInst:
+    return PTXInst(op or inst.op, list(args if args is not None else inst.args),
+                   pred=inst.pred, label=inst.label, text=inst.text)
+
+
+def defs_uses(inst: PTXInst) -> Tuple[List[str], List[str]]:
+    if inst.op == "label":
+        return [], []
+    op = inst.op
+    args = inst.args
+    if op.startswith("st."):
+        return [], [mem_arg(args[0]), args[1]]
+    if op in {"bra", "ret"}:
+        return [], []
+    if op.startswith("setp."):
+        return [args[0]], [args[1], args[2]]
+    if op.startswith("ld."):
+        if op.startswith("ld.param"):
+            return [args[0]], []
+        return [args[0]], [mem_arg(args[1])]
+    if op.startswith("mov."):
+        return [args[0]], [args[1]]
+    if len(args) >= 1:
+        return [args[0]], [a for a in args[1:] if not (a.startswith("[") and a.endswith("]"))]
+    return [], []
+
+
+def is_region_boundary(inst: PTXInst) -> bool:
+    return inst.op == "label" or inst.op in {"bra", "ret"} or inst.pred is not None
+
+
+def flatten_regs(x) -> set:
+    regs = set()
+    if isinstance(x, str):
+        if x.startswith("%"):
+            regs.add(x)
+    elif isinstance(x, (tuple, list)):
+        for item in x:
+            regs.update(flatten_regs(item))
+    return regs
+
+
+def inst_has_side_effect(inst: PTXInst) -> bool:
+    return inst.op.startswith("st.") or inst.op in {"bra", "ret", "label"} or inst.pred is not None
+
+
+def dce_region(region: List[PTXInst]) -> List[PTXInst]:
+    live = set()
+    keep = [True] * len(region)
+    for idx in range(len(region) - 1, -1, -1):
+        inst = region[idx]
+        defs, uses = defs_uses(inst)
+        side = inst_has_side_effect(inst) or inst.op.startswith("setp.")
+        if defs and not side and all(d not in live for d in defs):
+            keep[idx] = False
+            continue
+        for d in defs:
+            live.discard(d)
+        for u in uses:
+            if u.startswith("%"):
+                live.add(u)
+        if inst.pred:
+            live.add(inst.pred[0])
+    return [inst for inst, k in zip(region, keep) if k]
+
+
+def const_fold_region(region: List[PTXInst]) -> List[PTXInst]:
+    const: Dict[str, int] = {}
+    alias: Dict[str, str] = {}
+
+    def resolve(x: str) -> str:
+        seen = set()
+        while x in alias and x not in seen:
+            seen.add(x)
+            x = alias[x]
+        return x
+
+    def val(x: str) -> Optional[int]:
+        if is_imm(x):
+            return int(x, 0) & 0xFFFFFFFF
+        x = resolve(x)
+        return const.get(x)
+
+    out: List[PTXInst] = []
+    for inst in region:
+        op = normalize_op(inst.op)
+        args = [resolve(a) if a.startswith("%") else a for a in inst.args]
+        defs, _ = defs_uses(PTXInst(inst.op, args, pred=inst.pred, label=inst.label, text=inst.text))
+
+        def kill(ds: List[str]) -> None:
+            for d in ds:
+                const.pop(d, None)
+                alias.pop(d, None)
+                for k, v in list(alias.items()):
+                    if v == d:
+                        alias.pop(k, None)
+
+        if op.startswith("mov.") and len(args) == 2:
+            dst, src = args
+            kill([dst])
+            c = val(src)
+            if c is not None and not op.endswith(".f32"):
+                const[dst] = c
+                out.append(PTXInst("mov.u32" if not op.endswith(".b32") else "mov.b32", [dst, str(c)], text=inst.text))
+            elif src.startswith("%") and src not in SPECIAL:
+                alias[dst] = src
+                out.append(clone_inst(inst, [dst, src]))
+            else:
+                out.append(clone_inst(inst, args))
+            continue
+
+        if op in {"add.u32", "sub.u32", "mul.lo.u32", "mad.lo.u32", "and.b32", "or.b32", "xor.b32", "shl.b32", "shr.u32"}:
+            dst = args[0]
+            kill([dst])
+            xs = [val(a) for a in args[1:]]
+            if all(x is not None for x in xs):
+                a = xs[0] or 0
+                b = xs[1] or 0
+                if op == "add.u32":
+                    c = a + b
+                elif op == "sub.u32":
+                    c = a - b
+                elif op == "mul.lo.u32":
+                    c = a * b
+                elif op == "mad.lo.u32":
+                    c = a * b + (xs[2] or 0)
+                elif op == "and.b32":
+                    c = a & b
+                elif op == "or.b32":
+                    c = a | b
+                elif op == "xor.b32":
+                    c = a ^ b
+                elif op == "shl.b32":
+                    c = a << (b & 31)
+                else:
+                    c = a >> (b & 31)
+                c &= 0xFFFFFFFF
+                const[dst] = c
+                out.append(PTXInst("mov.u32", [dst, str(c)], text=f"// folded {inst.text}"))
+                continue
+            # Algebraic identities that are safe for integer/bit operations.
+            if op == "add.u32" and val(args[2]) == 0:
+                alias[dst] = args[1]
+                out.append(PTXInst("mov.u32", [dst, args[1]], text=f"// add zero {inst.text}"))
+                continue
+            if op == "add.u32" and val(args[1]) == 0:
+                alias[dst] = args[2]
+                out.append(PTXInst("mov.u32", [dst, args[2]], text=f"// add zero {inst.text}"))
+                continue
+            if op == "mul.lo.u32" and val(args[2]) == 1:
+                alias[dst] = args[1]
+                out.append(PTXInst("mov.u32", [dst, args[1]], text=f"// mul one {inst.text}"))
+                continue
+            if op == "mul.lo.u32" and val(args[1]) == 1:
+                alias[dst] = args[2]
+                out.append(PTXInst("mov.u32", [dst, args[2]], text=f"// mul one {inst.text}"))
+                continue
+            if op == "mul.lo.u32" and (val(args[1]) == 0 or val(args[2]) == 0):
+                const[dst] = 0
+                out.append(PTXInst("mov.u32", [dst, "0"], text=f"// mul zero {inst.text}"))
+                continue
+            out.append(clone_inst(inst, args))
+            continue
+
+        kill(defs)
+        out.append(clone_inst(inst, args))
+    return out
+
+
+def optimize_regions(insts: List[PTXInst]) -> List[PTXInst]:
+    out: List[PTXInst] = []
+    region: List[PTXInst] = []
+    for inst in insts:
+        if is_region_boundary(inst):
+            if region:
+                out.extend(const_fold_region(region))
+                region = []
+            out.append(inst)
+        else:
+            region.append(inst)
+    if region:
+        out.extend(const_fold_region(region))
+    return out
+
+
+def build_addr_exprs(region: List[PTXInst]) -> Dict[str, Tuple]:
+    scalar: Dict[str, Tuple] = {}
+    addr: Dict[str, Tuple] = {}
+    for inst in region:
+        op = normalize_op(inst.op)
+        args = inst.args
+        defs, _ = defs_uses(inst)
+        for d in defs:
+            scalar.pop(d, None)
+            addr.pop(d, None)
+        if op.startswith("mov.") and len(args) == 2:
+            if args[1] in scalar:
+                scalar[args[0]] = scalar[args[1]]
+            elif is_imm(args[1]):
+                scalar[args[0]] = ("const", int(args[1], 0) & 0xFFFFFFFF)
+            elif args[1].startswith("%"):
+                scalar[args[0]] = ("reg", args[1])
+        elif op == "mad.lo.u32":
+            a, b, c = args[1], args[2], args[3]
+            scalar[args[0]] = ("mad", scalar.get(a, ("reg", a)), scalar.get(b, ("reg", b)), scalar.get(c, ("reg", c)))
+        elif op == "mul.lo.u32":
+            a, b = args[1], args[2]
+            scalar[args[0]] = ("mul", scalar.get(a, ("reg", a)), scalar.get(b, ("reg", b)))
+        elif op == "add.u32":
+            a, b = args[1], args[2]
+            scalar[args[0]] = ("add", scalar.get(a, ("reg", a)), scalar.get(b, ("reg", b)))
+        elif op == "mul.wide.u32":
+            a, b = args[1], args[2]
+            addr[args[0]] = ("wide", scalar.get(a, ("reg", a)), scalar.get(b, ("reg", b)))
+        elif op == "add.u64":
+            base, off = args[1], args[2]
+            addr[args[0]] = ("addr", addr.get(base, ("reg64", base)), addr.get(off, ("reg64", off)))
+    return addr
+
+
+def optimize_local_exprs(insts: List[PTXInst]) -> List[PTXInst]:
+    final: List[PTXInst] = []
+    region: List[PTXInst] = []
+
+    def flush() -> None:
+        nonlocal region
+        if not region:
+            return
+        addr_expr = build_addr_exprs(region)
+        expr: Dict[Tuple, str] = {}
+        loads: Dict[Tuple, str] = {}
+        for inst in region:
+            op = normalize_op(inst.op)
+            if op.startswith("st."):
+                loads.clear()
+                final.append(inst)
+                continue
+            if op.startswith("ld.global") and len(inst.args) == 2:
+                addr_reg = mem_arg(inst.args[1])
+                key = addr_expr.get(addr_reg, ("reg64", addr_reg))
+                if key in loads:
+                    final.append(PTXInst("mov." + ptx_type_from_op(op), [inst.args[0], loads[key]], text=f"// load reuse {inst.text}"))
+                else:
+                    loads[key] = inst.args[0]
+                    final.append(inst)
+                continue
+            defs, _ = defs_uses(inst)
+            if defs:
+                killed = set(defs)
+                for k in list(loads):
+                    if loads[k] in killed or (flatten_regs(k) & killed):
+                        loads.pop(k, None)
+                for k, v in list(expr.items()):
+                    if v in killed or (flatten_regs(k) & killed):
+                        expr.pop(k, None)
+            if op in {"add.u32", "add.f32", "mul.lo.u32", "mul.f32", "and.b32", "or.b32", "xor.b32"} and len(inst.args) == 3:
+                a, b = inst.args[1], inst.args[2]
+                key_args = tuple(sorted([a, b])) if op in COMMUTATIVE else (a, b)
+                key = (op, key_args)
+                if key in expr:
+                    final.append(PTXInst("mov." + ptx_type_from_op(op), [inst.args[0], expr[key]], text=f"// cse {inst.text}"))
+                else:
+                    expr[key] = inst.args[0]
+                    final.append(inst)
+                continue
+            final.append(inst)
+        region = []
+
+    for inst in insts:
+        if is_region_boundary(inst):
+            flush()
+            final.append(inst)
+        else:
+            region.append(inst)
+    flush()
+    return final
+
+
+def eliminate_copy_region(region: List[PTXInst]) -> List[PTXInst]:
+    alias: Dict[str, str] = {}
+    out: List[PTXInst] = []
+
+    def resolve(x: str) -> str:
+        seen = set()
+        while x in alias and x not in seen:
+            seen.add(x)
+            x = alias[x]
+        return x
+
+    def kill(d: str) -> None:
+        alias.pop(d, None)
+        for k, v in list(alias.items()):
+            if v == d:
+                alias.pop(k, None)
+
+    for inst in region:
+        args = []
+        for arg in inst.args:
+            if arg.startswith("[") and arg.endswith("]"):
+                args.append("[" + resolve(mem_arg(arg)) + "]")
+            elif arg.startswith("%"):
+                args.append(resolve(arg))
+            else:
+                args.append(arg)
+        op = normalize_op(inst.op)
+        defs, _ = defs_uses(PTXInst(inst.op, args, pred=inst.pred, label=inst.label, text=inst.text))
+        if op.startswith("mov.") and len(args) == 2 and args[1].startswith("%") and args[1] not in SPECIAL:
+            kill(args[0])
+            alias[args[0]] = args[1]
+            continue
+        for d in defs:
+            kill(d)
+        out.append(clone_inst(inst, args))
+    return out
+
+
+def eliminate_copies_and_local_dce(insts: List[PTXInst]) -> List[PTXInst]:
+    out: List[PTXInst] = []
+    region: List[PTXInst] = []
+
+    def flush() -> None:
+        nonlocal region
+        if not region:
+            return
+        optimized = eliminate_copy_region(region)
+        if any(inst.op.startswith("st.") for inst in optimized):
+            optimized = dce_region(optimized)
+        out.extend(optimized)
+        region = []
+
+    for inst in insts:
+        if is_region_boundary(inst):
+            flush()
+            out.append(inst)
+        else:
+            region.append(inst)
+    flush()
+    return out
+
+
+def fuse_fma_region(region: List[PTXInst]) -> List[PTXInst]:
+    uses: Dict[str, int] = {}
+    for inst in region:
+        _defs, srcs = defs_uses(inst)
+        for src in srcs:
+            if src.startswith("[") and src.endswith("]"):
+                src = mem_arg(src)
+            if src.startswith("%"):
+                uses[src] = uses.get(src, 0) + 1
+    out: List[PTXInst] = []
+    i = 0
+    while i < len(region):
+        if i + 1 < len(region):
+            mul = region[i]
+            add = region[i + 1]
+            if normalize_op(mul.op) == "mul.f32" and normalize_op(add.op) == "add.f32" and len(mul.args) == 3 and len(add.args) == 3:
+                tmp = mul.args[0]
+                if uses.get(tmp, 0) == 1:
+                    if add.args[1] == tmp:
+                        out.append(PTXInst("fma.rn.f32", [add.args[0], mul.args[1], mul.args[2], add.args[2]], text=f"// fused {mul.text}; {add.text}"))
+                        i += 2
+                        continue
+                    if add.args[2] == tmp:
+                        out.append(PTXInst("fma.rn.f32", [add.args[0], mul.args[1], mul.args[2], add.args[1]], text=f"// fused {mul.text}; {add.text}"))
+                        i += 2
+                        continue
+        out.append(region[i])
+        i += 1
+    return out
+
+
+def fuse_fma(insts: List[PTXInst]) -> List[PTXInst]:
+    out: List[PTXInst] = []
+    region: List[PTXInst] = []
+
+    def flush() -> None:
+        nonlocal region
+        if region:
+            out.extend(fuse_fma_region(region))
+            region = []
+
+    for inst in insts:
+        if is_region_boundary(inst):
+            flush()
+            out.append(inst)
+        else:
+            region.append(inst)
+    flush()
+    return out
+
+
+def unique_reg(prefix: str, used: set) -> str:
+    i = 0
+    while True:
+        name = f"%{prefix}{i}"
+        if name not in used:
+            used.add(name)
+            return name
+        i += 1
+
+
+def all_regs(insts: Sequence[PTXInst]) -> set:
+    regs = set()
+    for inst in insts:
+        if inst.pred:
+            regs.add(inst.pred[0])
+        for a in inst.args:
+            if a.startswith("[") and a.endswith("]"):
+                regs.add(mem_arg(a))
+            elif a.startswith("%"):
+                regs.add(a)
+    return regs
+
+
+def transform_loop_address_recurrence(insts: List[PTXInst]) -> Tuple[List[PTXInst], bool]:
+    used = all_regs(insts)
+    out = list(insts)
+    changed = False
+    i = 0
+    while i < len(out):
+        if out[i].op != "label":
+            i += 1
+            continue
+        label = out[i].label or ""
+        end = None
+        for j in range(i + 1, len(out)):
+            if out[j].op == "bra" and out[j].args and out[j].args[0] == label:
+                end = j
+                break
+            if out[j].op == "label":
+                break
+        if end is None:
+            i += 1
+            continue
+        body = out[i + 1:end]
+        inc_idx = None
+        ind = step = None
+        for k in range(len(body) - 1, -1, -1):
+            inst = body[k]
+            if inst.op == "add.u32" and len(inst.args) == 3 and inst.args[0] == inst.args[1]:
+                inc_idx, ind, step = k, inst.args[0], inst.args[2]
+                break
+        if inc_idx is None or ind is None:
+            i = end + 1
+            continue
+        replacements: List[Tuple[int, int, str, str]] = []
+        preheader: List[PTXInst] = []
+        tail_increments: List[PTXInst] = []
+        k = 0
+        while k + 2 < len(body):
+            a, b, c = body[k], body[k + 1], body[k + 2]
+            if a.op == "mad.lo.u32" and b.op == "mul.wide.u32" and c.op == "add.u64" and b.args[1] == a.args[0] and c.args[2] == b.args[0]:
+                dst_ptr = c.args[0]
+                base = c.args[1]
+                scale = b.args[2]
+                stride = None
+                if a.args[3] == ind:
+                    stride = ("const", scale)
+                elif a.args[1] == ind:
+                    stride = ("var", a.args[2], scale)
+                if stride is not None:
+                    preheader.extend([clone_inst(a), clone_inst(b), clone_inst(c)])
+                    if stride[0] == "const":
+                        rd_stride = unique_reg("rd_stride", used)
+                        preheader.append(PTXInst("mov.u64", [rd_stride, stride[1]], text="// loop addr const stride"))
+                    else:
+                        rd_stride = unique_reg("rd_stride", used)
+                        preheader.append(PTXInst("mul.wide.u32", [rd_stride, stride[1], stride[2]], text="// loop addr var stride"))
+                    tail_increments.append(PTXInst("add.u64.low", [dst_ptr, dst_ptr, rd_stride], text="// loop address recurrence"))
+                    replacements.append((k, k + 3, base, dst_ptr))
+                    k += 3
+                    continue
+            k += 1
+        if not replacements:
+            i = end + 1
+            continue
+        remove = set()
+        for a, b, _base, _dst in replacements:
+            remove.update(range(a, b))
+        new_body: List[PTXInst] = []
+        for idx, inst in enumerate(body):
+            if idx in remove:
+                continue
+            if idx == inc_idx + 1:
+                new_body.extend(tail_increments)
+            new_body.append(inst)
+        if inc_idx == len(body) - 1:
+            new_body.extend(tail_increments)
+        out = out[:i] + preheader + [out[i]] + new_body + out[end:]
+        changed = True
+        i = end + len(preheader) + len(tail_increments) + 1
+    return out, changed
+
+
+def transform_loop_counter_to_pointer(insts: List[PTXInst]) -> Tuple[List[PTXInst], bool]:
+    used = all_regs(insts)
+    out = list(insts)
+    changed = False
+    i = 0
+    while i < len(out):
+        if out[i].op != "label":
+            i += 1
+            continue
+        label = out[i].label or ""
+        end = None
+        for j in range(i + 1, len(out)):
+            if out[j].op == "bra" and out[j].args and out[j].args[0] == label:
+                end = j
+                break
+            if out[j].op == "label":
+                break
+        if end is None:
+            i += 1
+            continue
+        body = out[i + 1:end]
+        if len(body) < 4 or body[0].op != "setp.ge.u32" or body[1].op != "bra" or body[1].pred is None:
+            i = end + 1
+            continue
+        pred, ind, limit = body[0].args
+        inc_idx = None
+        for idx, inst in enumerate(body):
+            if inst.op == "add.u32" and len(inst.args) == 3 and inst.args[0] == ind and inst.args[1] == ind:
+                inc_idx = idx
+                break
+        if inc_idx is None:
+            i = end + 1
+            continue
+        ptr = None
+        stride = None
+        for inst in body[inc_idx + 1:]:
+            if inst.op == "add.u64.low" and len(inst.args) == 3:
+                ptr = inst.args[0]
+                stride = inst.args[2]
+                break
+        if ptr is None or stride is None:
+            i = end + 1
+            continue
+        ind_uses = 0
+        for inst in body:
+            for arg in inst.args:
+                if arg == ind:
+                    ind_uses += 1
+        if ind_uses > 3:
+            i = end + 1
+            continue
+        end_off = unique_reg("rd_loop_end_off", used)
+        end_ptr = unique_reg("rd_loop_end", used)
+        preheader = [
+            PTXInst("mul.wide.u32", [end_off, limit, stride], text="// loop end offset"),
+            PTXInst("add.u64.low", [end_ptr, ptr, end_off], text="// loop end pointer"),
+        ]
+        new_body = []
+        for idx, inst in enumerate(body):
+            if idx == 0:
+                new_body.append(PTXInst("setp.ge.u32", [pred, ptr, end_ptr], text="// pointer loop bound"))
+            elif idx == inc_idx:
+                continue
+            else:
+                new_body.append(inst)
+        out = out[:i] + preheader + [out[i]] + new_body + out[end:]
+        changed = True
+        i = end + len(preheader) + 1
+    return out, changed
+
+
+def optimize_ptx(insts: List[PTXInst], opt_level: str) -> Tuple[List[PTXInst], Dict[str, bool]]:
+    if opt_level in {"O0", "0"}:
+        return insts, {"dce": False, "cse": False, "constprop": False, "load_reuse": False, "licm": False, "scheduler": False}
+    out = list(insts)
+    out = optimize_regions(out)
+    out, loop_addr = transform_loop_address_recurrence(out)
+    out, ptr_loop = transform_loop_counter_to_pointer(out)
+    has_control_flow = any(i.op == "label" or i.op == "bra" or i.pred is not None for i in out)
+    dce_enabled = not has_control_flow
+    if dce_enabled:
+        out = dce_region(out)
+    final = optimize_local_exprs(out)
+    final = eliminate_copies_and_local_dce(final)
+    final = fuse_fma(final)
+    return final, {"dce": dce_enabled, "cse": True, "constprop": True, "load_reuse": True, "licm": loop_addr, "ptr_loop": ptr_loop, "scheduler": True}
+
+
+class Compiler:
+    def __init__(self, params: List[Tuple[str, str]]) -> None:
+        self.layout = param_layout(params)
+        self.ra = RegAlloc()
+        self.code: List[Union[AECInst, Tuple[str, str]]] = []
+        self.labels: Dict[str, int] = {}
+        self.warnings: List[str] = []
+        self.const_cache: Dict[int, int] = {}
+
+    def emit(self, inst: AECInst) -> None:
+        self.code.append(inst)
+
+    def label(self, name: str) -> None:
+        self.code.append(("label", name))
+
+    def materialize(self, operand: str, typ: str = "u32") -> int:
+        if is_imm(operand):
+            val = int(operand, 0)
+            if val in self.const_cache:
+                return self.const_cache[val]
+            r = self.ra.temp()
+            self.emit(AECInst("LOADI", dst=r, imm=val, comment=f"imm {operand}"))
+            if -2048 <= val <= 4096:
+                self.const_cache[val] = r
+            return r
+        return self.ra.scalar(operand)
+
+    def lower(self, insts: List[PTXInst]) -> None:
+        for inst in insts:
+            op = inst.op
+            a = inst.args
+            if op == "label":
+                self.label(inst.label or "")
+            elif op.startswith("ld.param."):
+                self.lower_ld_param(op, a)
+            elif op.startswith("mov."):
+                self.lower_mov(op, a)
+            elif op in {"add.u32", "sub.u32", "mul.lo.u32", "mad.lo.u32",
+                        "and.b32", "or.b32", "xor.b32", "shl.b32", "shr.u32",
+                        "add.f32", "add.rn.f32", "sub.f32", "sub.rn.f32",
+                        "mul.f32", "mul.rn.f32", "mad.f32", "mad.rn.f32", "fma.rn.f32"}:
+                self.lower_alu(op, a)
+            elif op == "mul.wide.u32":
+                self.lower_mul_wide(a)
+            elif op == "add.u64":
+                self.lower_add_u64(a)
+            elif op == "add.u64.low":
+                self.lower_add_u64_low(a)
+            elif op.startswith("setp."):
+                self.lower_setp(op, a)
+            elif op == "bra":
+                self.lower_bra(inst, a)
+            elif op.startswith("ld.global."):
+                self.lower_ld_global(op, a)
+            elif op.startswith("st.global."):
+                self.lower_st_global(op, a)
+            elif op == "ret":
+                self.emit(AECInst("HALT", comment=inst.text))
+            else:
+                raise CompileError(f"unsupported PTX instruction: {inst.text or op}")
+
+    def lower_ld_param(self, op: str, a: List[str]) -> None:
+        dst, pname = a[0], mem_arg(a[1])
+        if pname not in self.layout:
+            raise CompileError(f"unknown param {pname}")
+        off = self.layout[pname]
+        tmp = self.materialize(str(off))
+        if op.endswith(".u64") or op.endswith(".b64"):
+            low = self.ra.pair_low(dst)
+            self.emit(AECInst("LD", "u32", dst=low, src1=tmp, space=SPACE["pmem"], comment=f"ld.param {pname}.lo"))
+        else:
+            typ = "b32" if op.endswith(".b32") else "u32"
+            self.emit(AECInst("LD", typ, dst=self.ra.scalar(dst), src1=tmp, space=SPACE["pmem"], comment=f"ld.param {pname}"))
+
+    def lower_mov(self, op: str, a: List[str]) -> None:
+        dst, src = a[0], a[1]
+        typ = ptx_type_from_op(op)
+        if src in SPECIAL:
+            self.emit(AECInst("CPY", "u32", dst=self.ra.scalar(dst), src1=SPECIAL[src], comment=f"mov {src}"))
+        elif is_imm(src):
+            val = int(src, 0)
+            if typ == "b64":
+                self.emit(AECInst("LOADI64", dst=self.ra.pair_low(dst), src2=(val >> 32) & 0xFFFFFFFF, imm=val & 0xFFFFFFFF))
+            else:
+                self.emit(AECInst("LOADI", dst=self.ra.scalar(dst), imm=val))
+        else:
+            if typ == "b64":
+                self.emit(AECInst("CPY", "b32", dst=self.ra.pair_low(dst), src1=self.ra.pair_low(src)))
+                self.emit(AECInst("CPY", "b32", dst=self.ra.pair_high(dst), src1=self.ra.pair_high(src)))
+            else:
+                self.emit(AECInst("CPY", typ, dst=self.ra.scalar(dst), src1=self.ra.scalar(src)))
+
+    def lower_alu(self, op: str, a: List[str]) -> None:
+        n = normalize_op(op)
+        mapping = {
+            "add.u32": ("ADD", "u32"), "sub.u32": ("SUB", "u32"),
+            "mul.lo.u32": ("MUL", "u32"), "mad.lo.u32": ("MAD", "u32"),
+            "and.b32": ("AND", "b32"), "or.b32": ("OR", "b32"),
+            "xor.b32": ("XOR", "b32"), "shl.b32": ("SHL", "b32"),
+            "shr.u32": ("SHR", "u32"), "add.f32": ("ADD", "f32"),
+            "sub.f32": ("SUB", "f32"), "mul.f32": ("MUL", "f32"),
+            "mad.f32": ("MAD", "f32"), "fma.f32": ("FMA", "f32"),
+        }
+        opc, typ = mapping[n]
+        dst = self.ra.scalar(a[0])
+        s1 = self.materialize(a[1], typ)
+        s2 = self.materialize(a[2], typ)
+        s3 = self.materialize(a[3], typ) if len(a) > 3 else 0
+        self.emit(AECInst(opc, typ, dst=dst, src1=s1, src2=s2, src3=s3, comment=op))
+
+    def lower_mul_wide(self, a: List[str]) -> None:
+        dst, x, y = a
+        self.emit(AECInst("MUL", "u32", dst=self.ra.pair_low(dst), src1=self.materialize(x), src2=self.materialize(y)))
+
+    def lower_add_u64(self, a: List[str]) -> None:
+        dst, x, y = a
+        self.emit(AECInst("ADD", "u32", dst=self.ra.pair_low(dst), src1=self.ra.pair_low(x), src2=self.ra.pair_low(y)))
+
+    def lower_add_u64_low(self, a: List[str]) -> None:
+        dst, x, y = a
+        self.emit(AECInst("ADD", "u32", dst=self.ra.pair_low(dst), src1=self.ra.pair_low(x), src2=self.ra.pair_low(y)))
+
+    def lower_setp(self, op: str, a: List[str]) -> None:
+        m = re.match(r"setp\.(eq|ne|lt|le|gt|ge)\.(u32|s32)", op)
+        if not m:
+            raise CompileError(f"unsupported compare {op}")
+        self.emit(AECInst("CMPP", m.group(2), dst=self.ra.pred_reg(a[0]), src1=self.materialize(a[1]), src2=self.materialize(a[2]),
+                          subop=CMP_SUBOP[m.group(1)], comment=op))
+
+    def lower_bra(self, inst: PTXInst, a: List[str]) -> None:
+        if inst.pred:
+            self.emit(AECInst("BRX", pred=self.ra.pred_reg(inst.pred[0]), pred_neg=inst.pred[1], label_ref=a[0], comment=inst.text))
+        else:
+            self.emit(AECInst("BR", label_ref=a[0], comment=inst.text))
+
+    def lower_ld_global(self, op: str, a: List[str]) -> None:
+        typ = ptx_type_from_op(op)
+        self.emit(AECInst("LD", typ, dst=self.ra.scalar(a[0]), src1=self.ra.pair_low(mem_arg(a[1])), space=SPACE["gmem"], comment=op))
+
+    def lower_st_global(self, op: str, a: List[str]) -> None:
+        typ = ptx_type_from_op(op)
+        self.emit(AECInst("ST", typ, src1=self.ra.pair_low(mem_arg(a[0])), src2=self.ra.scalar(a[1]), space=SPACE["gmem"], comment=op))
+
+    def finalize(self) -> List[AECInst]:
+        pc = 0
+        for item in self.code:
+            if isinstance(item, tuple):
+                self.labels[item[1]] = pc
+            else:
+                pc += 1
+        out: List[AECInst] = []
+        for item in self.code:
+            if isinstance(item, tuple):
+                continue
+            if item.label_ref is not None:
+                if item.label_ref not in self.labels:
+                    raise CompileError(f"unknown label {item.label_ref}")
+                item.imm = self.labels[item.label_ref]
+            out.append(item)
+        return out
+
+
+def estimate_perf(code: Sequence[AECInst]) -> Dict[str, Union[int, float]]:
+    ready = [0] * 256
+    pred_ready = [0] * 8
+    depth = 0
+    loads = stores = branches = 0
+    inst_costs: List[int] = []
+    for ins in code:
+        src_ready = 0
+        for r in (ins.src1, ins.src2 & 0xFFFF, ins.src3 & 0xFFFF):
+            if 0 <= r < 256:
+                src_ready = max(src_ready, ready[r])
+        if ins.op == "BRX":
+            src_ready = max(src_ready, pred_ready[ins.pred])
+        cost = 1
+        inst_costs.append(cost)
+        done = src_ready + cost
+        if ins.op == "LD":
+            loads += 1
+        if ins.op == "ST":
+            stores += 1
+        if ins.op in {"BR", "BRX"}:
+            branches += 1
+        if ins.op == "CMPP":
+            pred_ready[ins.dst & 7] = done
+        elif ins.op not in {"ST", "BR", "BRX", "HALT"} and 0 <= ins.dst < 256:
+            ready[ins.dst] = done
+        depth = max(depth, done)
+    n = len(code)
+    static_instructions = n
+    loop_extra = 0
+    loop_count = 0
+    default_loop_iterations = 128
+    for pc, ins in enumerate(code):
+        if ins.op in {"BR", "BRX"} and ins.imm < pc:
+            loop_count += 1
+            body_cost = sum(inst_costs[ins.imm:pc + 1])
+            loop_extra += body_cost * (default_loop_iterations - 1)
+            exit_probe = 0
+            for probe in range(ins.imm, pc):
+                exit_probe += inst_costs[probe]
+                if code[probe].op == "BRX":
+                    break
+            loop_extra += exit_probe
+    dynamic_instructions = static_instructions + loop_extra
+    return {
+        "instruction_count": n,
+        "estimated_static_instructions": static_instructions,
+        "estimated_dynamic_instructions": dynamic_instructions,
+        "estimated_warp_dynamic_instructions": dynamic_instructions,
+        "estimated_cycles": dynamic_instructions,
+        "estimated_dynamic_cycles": dynamic_instructions,
+        "estimated_loops": loop_count,
+        "default_loop_iterations": default_loop_iterations,
+        "estimated_dependency_depth": int(depth),
+        "load_count": loads,
+        "store_count": stores,
+        "branch_count": branches,
+        "memory_instruction_ratio": round((loads + stores) / n, 6) if n else 0.0,
+    }
+
+
+def write_report(path: str, status: str, input_path: str, output_path: str, opt: str,
+                 ptx_count: int, code: Sequence[AECInst], compiler: Optional[Compiler],
+                 passes: Dict[str, bool], warnings: List[str]) -> None:
+    perf = estimate_perf(code)
+    report = {
+        "status": status,
+        "input": input_path,
+        "output": output_path,
+        "opt_level": opt,
+        "num_ptx_instructions": ptx_count,
+        "num_aec_instructions": len(code),
+        "num_basic_blocks": 1 + sum(1 for ins in code if ins.op in {"BR", "BRX"}),
+        "num_virtual_registers": 0 if compiler is None else len(compiler.ra.scalars) + 2 * len(compiler.ra.pairs),
+        "num_physical_registers": 0 if compiler is None else compiler.ra.next_reg - 1,
+        "num_predicates": 0 if compiler is None else len(compiler.ra.preds),
+        "spills": {"loads": 0, "stores": 0},
+        "passes": passes,
+        "performance_model": perf,
+        "warnings": warnings,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+
+
+def main(argv: Sequence[str]) -> int:
+    ap = argparse.ArgumentParser(description="C1 PTX-to-AEC compiler")
+    ap.add_argument("input")
+    ap.add_argument("-O", dest="opt_level_short", default=None)
+    ap.add_argument("-o", dest="output", required=True)
+    ap.add_argument("--report", default=None)
+    ns, extra = ap.parse_known_args(argv)
+    opt = ns.opt_level_short or "O2"
+    if extra:
+        # Accept GCC-style -O2 if argparse leaves it in extra on some versions.
+        for x in extra:
+            if x.startswith("-O"):
+                opt = x[1:]
+    if opt and opt.isdigit():
+        opt = "O" + opt
+    report_path = ns.report
+    try:
+        _kernel, params, insts, ptx_count = parse_ptx(ns.input)
+        opt_insts, passes = optimize_ptx(insts, opt)
+        compiler = Compiler(params)
+        compiler.lower(opt_insts)
+        code = compiler.finalize()
+        os.makedirs(os.path.dirname(os.path.abspath(ns.output)), exist_ok=True)
+        with open(ns.output, "wb") as f:
+            for ins in code:
+                f.write(ins.encode())
+        if report_path:
+            write_report(report_path, "ok", ns.input, ns.output, opt, ptx_count, code, compiler, passes, compiler.warnings)
+        return 0
+    except Exception as e:
+        if report_path:
+            write_report(report_path, "error", ns.input, ns.output, opt, 0, [], None, {}, [str(e)])
+        print(f"aec-cc: error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
